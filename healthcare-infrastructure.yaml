@@ -1,0 +1,294 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Healthcare Platform - Secure VPC with Private SNS Access'
+
+Parameters:
+  KeyPairName:
+    Description: EC2 Key Pair for SSH access
+    Type: AWS::EC2::KeyPair::KeyName
+  
+  InstanceType:
+    Description: EC2 instance type
+    Type: String
+    Default: t2.micro
+    AllowedValues: [t2.micro, t2.small, t2.medium]
+
+Resources:
+  # VPC Configuration
+  HealthcareVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: Healthcare-VPC
+        - Key: Purpose
+          Value: HIPAA-Compliant-Network
+
+  # Internet Gateway
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: Healthcare-IGW
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref HealthcareVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public Subnet
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HealthcareVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: Healthcare-Public-Subnet
+
+  # Private Subnet
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HealthcareVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: Healthcare-Private-Subnet
+
+  # Route Tables
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref HealthcareVPC
+      Tags:
+        - Key: Name
+          Value: Healthcare-Public-RT
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref HealthcareVPC
+      Tags:
+        - Key: Name
+          Value: Healthcare-Private-RT
+
+  # Routes
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # Route Table Associations
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  # Security Groups
+  HealthcareWebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for healthcare web application
+      VpcId: !Ref HealthcareVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP access
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS access
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 10.0.0.0/16
+          Description: SSH access from VPC only
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: Healthcare-Web-SG
+
+  # SNS Topic
+  HealthcareSNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: healthcare-patient-reports
+      DisplayName: Healthcare Patient Reports
+      KmsMasterKeyId: alias/aws/sns
+
+  # VPC Endpoint for SNS (Private Connection)
+  SNSVPCEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref HealthcareVPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.sns'
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref PrivateSubnet
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action:
+              - sns:Publish
+              - sns:Subscribe
+              - sns:Unsubscribe
+            Resource: '*'
+
+  # VPC Endpoint Security Group
+  VPCEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for VPC endpoints
+      VpcId: !Ref HealthcareVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.0.0.0/16
+          Description: HTTPS access for VPC endpoints
+
+  # IAM Role for EC2 to access SNS
+  HealthcareEC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: SNSPublishPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                  - sns:Subscribe
+                  - sns:Unsubscribe
+                  - sns:ListTopics
+                Resource: !Ref HealthcareSNSTopic
+
+  HealthcareInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref HealthcareEC2Role
+
+  # EC2 Instance
+  HealthcareWebInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: ami-0c55b159cbfafe1d0  # Amazon Linux 2 (update as needed)
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref HealthcareWebSecurityGroup
+      IamInstanceProfile: !Ref HealthcareInstanceProfile
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          yum install -y httpd php php-mysqli php-json git
+          
+          # Start Apache
+          systemctl start httpd
+          systemctl enable httpd
+          
+          # Install AWS CLI
+          curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+          unzip awscliv2.zip
+          ./aws/install
+          
+          # Clone healthcare application
+          cd /var/www/html
+          git clone https://github.com/yourusername/healthcare-sns-platform.git .
+          
+          # Set permissions
+          chown -R apache:apache /var/www/html
+          chmod -R 755 /var/www/html
+          
+          # Configure AWS region
+          echo "export AWS_DEFAULT_REGION=${AWS::Region}" >> /etc/environment
+          
+          # Restart Apache
+          systemctl restart httpd
+          
+          # Create health check endpoint
+          echo "<?php echo 'Healthcare Platform Online - ' . date('Y-m-d H:i:s'); ?>" > /var/www/html/health.php
+          
+      Tags:
+        - Key: Name
+          Value: Healthcare-Web-Server
+        - Key: Purpose
+          Value: HIPAA-Patient-Records
+
+Outputs:
+  VPCId:
+    Description: VPC ID
+    Value: !Ref HealthcareVPC
+    Export:
+      Name: Healthcare-VPC-ID
+
+  PublicSubnetId:
+    Description: Public Subnet ID
+    Value: !Ref PublicSubnet
+    Export:
+      Name: Healthcare-Public-Subnet-ID
+
+  PrivateSubnetId:
+    Description: Private Subnet ID
+    Value: !Ref PrivateSubnet
+    Export:
+      Name: Healthcare-Private-Subnet-ID
+
+  SNSTopicArn:
+    Description: SNS Topic ARN
+    Value: !Ref HealthcareSNSTopic
+    Export:
+      Name: Healthcare-SNS-Topic-ARN
+
+  WebInstancePublicIP:
+    Description: Public IP of web instance
+    Value: !GetAtt HealthcareWebInstance.PublicIp
+
+  WebInstancePrivateIP:
+    Description: Private IP of web instance
+    Value: !GetAtt HealthcareWebInstance.PrivateIp
+
+  ApplicationURL:
+    Description: Healthcare Application URL
+    Value: !Sub 'http://${HealthcareWebInstance.PublicIp}'
